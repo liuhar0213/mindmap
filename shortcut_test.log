@@ -1,0 +1,31 @@
+============================================================
+快捷键绑定诊断
+============================================================
+
+1. 配置的快捷键:
+   add_child            -> <Alt-Tab>
+   add_sibling          -> <Shift-Return>
+   quick_add_child      -> <Tab>
+   quick_add_sibling    -> <Return>
+
+2. 已绑定的快捷键:
+   add_child            -> <Alt-Tab>
+   add_sibling          -> <Shift-Return>
+   quick_add_child      -> <Tab>
+   quick_add_sibling    -> <Return>
+
+3. 快捷键处理器:
+   add_child            -> add_child
+   add_sibling          -> add_sibling
+   quick_add_child      -> quick_add_child
+   quick_add_sibling    -> quick_add_sibling
+
+4. 全局快捷键列表: {'quick_add_sibling', 'quick_add_child', 'add_child', 'add_sibling'}
+
+============================================================
+请手动测试快捷键:
+  - Enter: 添加兄弟节点
+  - Ctrl+Down: 添加子节点
+  - Tab: 快速添加子节点
+  - Shift+Enter: 快速添加兄弟节点
+============================================================
