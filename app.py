@@ -29,6 +29,10 @@ NODE_RADIUS_Y = 30
 MAX_HISTORY = 50
 AUTOSAVE_DELAY_MS = 1500
 
+# 键盘修饰键掩码，用于检测Ctrl/Alt/Shift/Meta等组合键
+MODIFIER_MASK = 0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x0100 | 0x0200
+NON_NAVIGATION_MASK = 0x0004 | 0x0008 | 0x0080 | 0x0100 | 0x0200
+
 
 def _generate_palette() -> list[str]:
     colors: list[str] = []
@@ -122,6 +126,8 @@ DEFAULT_SHORTCUTS: dict[str, str] = {
     "auto_layout": "<Control-l>",
     "add_child": "<Control-Down>",
     "add_sibling": "<Shift-Return>",
+    "add_independent": "<Control-Shift-N>",
+    "start_association": "<Control-Shift-A>",
     "rename": "<F2>",
     "delete": "<Delete>",
     "focus_search": "<Control-f>",
@@ -145,6 +151,7 @@ SHORTCUT_LABELS = {
     "auto_layout": "自动排版",
     "add_child": "添加子节点",
     "add_sibling": "添加兄弟节点",
+    "add_independent": "添加独立节点",
     "rename": "重命名",
     "delete": "删除",
     "focus_search": "搜索",
@@ -155,10 +162,18 @@ SHORTCUT_LABELS = {
     "center_view": "跳转至中心主题",
     "toggle_sidebar": "切换侧边栏",
     "toggle_compact": "切换紧凑布局",
-}
+    "start_association": "创建关联线",
+}  
 
 
-GLOBAL_SHORTCUT_ACTIONS = {"quick_add_child", "quick_add_sibling", "add_child", "add_sibling"}
+GLOBAL_SHORTCUT_ACTIONS = {
+    "quick_add_child",
+    "quick_add_sibling",
+    "add_child",
+    "add_sibling",
+    "add_independent",
+    "start_association",
+    }
 
 
 class MindMapApp:
@@ -197,6 +212,7 @@ class MindMapApp:
         self.shortcuts: dict[str, str] = DEFAULT_SHORTCUTS.copy()
         self._bound_shortcuts: dict[str, str] = {}
         self._menu_shortcut_entries: dict[str, tuple[tk.Menu, int]] = {}
+        self._pending_layout_after_id: str | None = None
 
         # 默认设置配置
         self.defaults_path = Path.home() / ".mindmap_defaults.json"
@@ -207,6 +223,7 @@ class MindMapApp:
             "background_gradient": None,
             "background_pattern": None,
             "layout_type": "logic_left",
+            "node_style": copy.deepcopy(self.mind_map.default_node_style),
         }
         self._sidebar_shortcut_labels: dict[str, tk.Button] = {}
         self._shortcut_window: tk.Toplevel | None = None
@@ -235,9 +252,12 @@ class MindMapApp:
         self._select_start_y = 0
         self._select_rect_id: int | None = None
         self._selected_nodes: set[int] = set()  # 批量选中的节点
+        self._association_start_id: int | None = None
+        self._context_menu_world: tuple[float, float] | None = None
 
         self._load_shortcuts()
         self._load_defaults()
+        self._apply_saved_node_style()
         self._build_ui()
         self._ensure_root()
         self._maybe_restore_autosave()
@@ -353,6 +373,18 @@ class MindMapApp:
             accelerator=self._format_shortcut_display("auto_layout"),
         )
         self._menu_shortcut_entries["auto_layout"] = (tools_menu, tools_menu.index("end"))
+                tools_menu.add_command(
+            label="添加独立节点",
+            command=self.add_independent_node,
+            accelerator=self._format_shortcut_display("add_independent"),
+        )
+        self._menu_shortcut_entries["add_independent"] = (tools_menu, tools_menu.index("end"))
+        tools_menu.add_command(
+            label="创建关联线",
+            command=self.start_association_mode,
+            accelerator=self._format_shortcut_display("start_association"),
+        )
+        self._menu_shortcut_entries["start_association"] = (tools_menu, tools_menu.index("end"))
         tools_menu.add_separator()
         tools_menu.add_command(
             label="跳转至中心主题",
@@ -476,6 +508,18 @@ class MindMapApp:
         )
         add_sibling_btn.pack(fill=tk.X, padx=20, pady=5)
         self._sidebar_shortcut_labels["add_sibling"] = add_sibling_btn
+
+        add_independent_btn = tk.Button(
+            sidebar, text=self._action_button_text("add_independent"), command=self.add_independent_node
+        )
+        add_independent_btn.pack(fill=tk.X, padx=20, pady=5)
+        self._sidebar_shortcut_labels["add_independent"] = add_independent_btn
+
+        association_btn = tk.Button(
+            sidebar, text=self._action_button_text("start_association"), command=self.start_association_mode
+        )
+        association_btn.pack(fill=tk.X, padx=20, pady=5)
+        self._sidebar_shortcut_labels["start_association"] = association_btn
 
         rename_btn = tk.Button(sidebar, text=self._action_button_text("rename"), command=self.rename_selected)
         rename_btn.pack(fill=tk.X, padx=20, pady=5)
@@ -858,6 +902,8 @@ class MindMapApp:
         self.context_menu = tk.Menu(self.root, tearoff=False)
         self.context_menu.add_command(label="添加子节点", command=self.add_child)
         self.context_menu.add_command(label="添加兄弟节点", command=self.add_sibling)
+        self.context_menu.add_command(label="添加独立节点", command=self.add_independent_node)
+        self.context_menu.add_command(label="创建关联线", command=self.start_association_mode)
         self.context_menu.add_separator()
         self.context_menu.add_command(label="重命名", command=self.rename_selected)
         self.context_menu.add_command(label="删除", command=self.delete_selected)
@@ -905,6 +951,9 @@ class MindMapApp:
         self.canvas.bind("<Button-2>", self.on_pan_start)
         self.canvas.bind("<B2-Motion>", self.on_pan_drag)
         self.canvas.bind("<ButtonRelease-2>", self.on_pan_end)
+
+        # 初始聚焦画布，确保方向键和快捷键立即可用
+        self.canvas.focus_set()
 
         # 延迟设置工具栏初始宽度（需要在窗口显示后）
         self.root.after(100, self._set_initial_sidebar_width)
@@ -995,10 +1044,22 @@ class MindMapApp:
         try:
             data = json.loads(self.defaults_path.read_text(encoding="utf-8"))
             for key, value in data.items():
-                if key in self.default_settings:
+                if key == "node_style" and isinstance(value, dict):
+                    merged = self.default_settings["node_style"].copy()
+                    merged.update(value)
+                    self.default_settings["node_style"] = merged
+                elif key in self.default_settings:
                     self.default_settings[key] = value
         except Exception:
             pass
+
+    def _apply_saved_node_style(self) -> None:
+        style = self.default_settings.get("node_style")
+        if not isinstance(style, dict):
+            return
+        merged = self.mind_map.default_node_style.copy()
+        merged.update(style)
+        self.mind_map.default_node_style = merged
 
     def _save_defaults(self) -> None:
         """保存默认设置"""
@@ -1024,6 +1085,7 @@ class MindMapApp:
             "auto_layout": self.auto_layout,
             "add_child": self.add_child,
             "add_sibling": self.add_sibling,
+            "add_independent": self.add_independent_node,
             "rename": self.rename_selected,
             "delete": self.delete_selected,
             "focus_search": self.focus_search,
@@ -1034,6 +1096,7 @@ class MindMapApp:
             "center_view": self.center_view,
             "toggle_sidebar": self.toggle_sidebar,
             "toggle_compact": self.toggle_compact_layout,
+            "start_association": self.start_association_mode,
         }
         return handlers.get(action)
 
@@ -1062,17 +1125,17 @@ class MindMapApp:
         self._update_shortcut_labels()
         self._save_shortcuts()
 
-        # 确保Tab和Return键的高优先级绑定（使用bind_all确保全局生效）
-        self.root.unbind_all("<Tab>")
-        self.root.unbind_all("<Return>")
-        self.root.bind_all("<Tab>", self.quick_add_child, add="+")
-        self.root.bind_all("<Return>", self.quick_add_sibling, add="+")
+        # 确保Tab/Enter快捷键全局生效，同时保留其他组合键
+        self.root.bind_all("<KeyPress-Tab>", self.quick_add_child, add="+")
+        self.root.bind_all("<KeyPress-Return>", self.quick_add_sibling, add="+")
+        self.root.bind_all("<KeyPress-KP_Enter>", self.quick_add_sibling, add="+")
 
-        # 绑定方向键导航（在所有快捷键之后）
-        self.root.bind("<Left>", self.navigate_left)
-        self.root.bind("<Right>", self.navigate_right)
-        self.root.bind("<Up>", self.navigate_up)
-        self.root.bind("<Down>", self.navigate_down)
+        # 绑定方向键导航（在所有快捷键之后，使用bind_all保证画布有焦点时也能响应）
+        self.root.bind_all("<KeyPress-Left>", self.navigate_left, add="+")
+        self.root.bind_all("<KeyPress-Right>", self.navigate_right, add="+")
+        self.root.bind_all("<KeyPress-Up>", self.navigate_up, add="+")
+        self.root.bind_all("<KeyPress-Down>", self.navigate_down, add="+")
+        self.root.bind_all("<KeyPress-Escape>", self._on_global_escape, add="+")
 
     def open_shortcut_editor(self) -> None:
         if self._shortcut_window is not None and self._shortcut_window.winfo_exists():
@@ -1214,6 +1277,7 @@ class MindMapApp:
         try:
             if messagebox.askyesno("恢复", "检测到自动保存文件，是否恢复上次编辑内容？"):
                 data = json.loads(self.autosave_path.read_text(encoding="utf-8"))
+                self._cancel_association_mode(refresh=False)
                 self.mind_map = MindMap.from_dict(data)
                 self.selected_node_id = self.mind_map.root_id
                 self._history = [copy.deepcopy(self.mind_map.to_dict())]
@@ -1237,6 +1301,25 @@ class MindMapApp:
         self._update_window_title()
         self._schedule_autosave()
 
+    def _update_default_style(self, **changes) -> None:
+        if not changes:
+            return
+        self.mind_map.default_node_style.update(changes)
+        self.default_settings["node_style"] = copy.deepcopy(self.mind_map.default_node_style)
+        self._save_defaults()
+
+    def _request_layout_after_style_change(self) -> None:
+        if self._pending_layout_after_id is not None:
+            self.root.after_cancel(self._pending_layout_after_id)
+        self._pending_layout_after_id = self.root.after(
+            120,
+            self._run_pending_layout,
+        )
+
+    def _run_pending_layout(self) -> None:
+        self._pending_layout_after_id = None
+        self.auto_layout(save_state=False, preserve_view=True, ensure_visible=self.selected_node_id)
+    
     def _schedule_autosave(self) -> None:
         if self._autosave_after_id is not None:
             self.root.after_cancel(self._autosave_after_id)
@@ -1290,8 +1373,15 @@ class MindMapApp:
     def to_world(self, x: float, y: float) -> tuple[float, float]:
         return (x - self.offset_x) / self.scale, (y - self.offset_y) / self.scale
 
-    def _calculate_text_size(self, text: str, font_size: int, font_family: str = "Arial",
-                            font_bold: bool = True, font_italic: bool = False) -> tuple[float, float]:
+    def _calculate_text_size(
+        self,
+        text: str,
+        font_size: int,
+        font_family: str = "Arial",
+        font_bold: bool = True,
+        font_italic: bool = False,
+        max_width: float | None = None,
+    ) -> tuple[float, float]:
         """计算文本的实际尺寸（像素）"""
         if not text:
             return (40, 20)  # 空文本的最小尺寸
@@ -1305,7 +1395,10 @@ class MindMapApp:
         font = (font_family, font_size, " ".join(font_style) if font_style else "normal")
 
         # 创建临时文本来测量尺寸
-        temp_text = self.canvas.create_text(0, 0, text=text, font=font, anchor="nw")
+        kwargs = {"text": text, "font": font, "anchor": "nw"}
+        if max_width and max_width > 0:
+            kwargs["width"] = max_width
+        temp_text = self.canvas.create_text(0, 0, **kwargs)
         bbox = self.canvas.bbox(temp_text)
         self.canvas.delete(temp_text)
 
@@ -1337,20 +1430,22 @@ class MindMapApp:
 
         # 计算padding
         border_padding = max(effective_border_width * 2, 10)
+        content_padding = border_padding + effective_border_width + (node.corner_radius if node.corner_radius > 0 else 0)
 
-        # 测量文本尺寸
         font_family = node.font_family if hasattr(node, 'font_family') and node.font_family else "Arial"
+        base_total_width = node.width if node.width else (200 if self._compact_mode else 260)
+        available_width = max(base_total_width - 2 * content_padding, 60)
+
         text_width, text_height = self._calculate_text_size(
             node.label if node.label else " ",
             node.font_size,
             font_family,
             node.font_bold,
-            node.font_italic
+            node.font_italic,
+            max_width=available_width,
         )
 
-        # 计算节点需要的总空间
-        h_padding = border_padding + effective_border_width + (node.corner_radius if node.corner_radius > 0 else 0)
-        node_width = text_width + h_padding * 2
+        node_width = node.width if node.width else max(text_width + content_padding * 2, 60)
 
         v_padding = border_padding * 0.6 + effective_border_width
         node_height = text_height + v_padding * 2
@@ -1359,9 +1454,6 @@ class MindMapApp:
         node_width = max(node_width, 60)
         node_height = max(node_height, 30)
 
-        # 如果用户只自定义了宽度或高度，则只自动计算另一个维度
-        if node.width:
-            node_width = node.width
         if node.height:
             node_height = node.height
 
@@ -1436,7 +1528,7 @@ class MindMapApp:
         self._ensure_depth_visible(node.id)
         self.selected_node_id = node.id
         # 自动排版（已包含refresh）
-        self.auto_layout(save_state=False)
+        self.auto_layout(save_state=False, preserve_view=False, ensure_visible=node.id)
         self._mark_dirty()
         self.start_inline_edit(node.id, select_all=True)
         return "break"
@@ -1454,10 +1546,55 @@ class MindMapApp:
         self._ensure_depth_visible(node.id)
         self.selected_node_id = node.id
         # 自动排版（已包含refresh）
-        self.auto_layout(save_state=False)
+        self.auto_layout(save_state=False, preserve_view=False, ensure_visible=node.id)
         self._mark_dirty()
         self.start_inline_edit(node.id, select_all=True)
         return "break"
+
+    def add_independent_node(
+        self,
+        _event: tk.Event | None = None,
+        *,
+        world_pos: tuple[float, float] | None = None,
+    ) -> str:
+        if world_pos is None:
+            if self._context_menu_world is not None:
+                world_pos = self._context_menu_world
+            else:
+                canvas_width = max(self.canvas.winfo_width(), 1)
+                canvas_height = max(self.canvas.winfo_height(), 1)
+                world_pos = self.to_world(canvas_width / 2, canvas_height / 2)
+        self._context_menu_world = None
+        self._save_state()
+        node = self.mind_map.create_independent_node("", world_pos[0], world_pos[1])
+        self.selected_node_id = node.id
+        self._mark_dirty()
+        self._ensure_node_visible(node.id)
+        self.refresh()
+        self.canvas.focus_set()
+        self.start_inline_edit(node.id, select_all=True)
+        return "break"
+
+    def start_association_mode(self, _event: tk.Event | None = None) -> str:
+        if self.selected_node_id is None:
+            messagebox.showinfo("提示", "请选择一个起始节点")
+            return "break"
+        if self._association_start_id == self.selected_node_id:
+            self._cancel_association_mode()
+            return "break"
+        self._association_start_id = self.selected_node_id
+        self.canvas.config(cursor="tcross")
+        self.canvas.focus_set()
+        self.refresh(draw_selection=False)
+        return "break"
+
+    def _cancel_association_mode(self, *, refresh: bool = True) -> None:
+        if self._association_start_id is None:
+            return
+        self._association_start_id = None
+        self.canvas.config(cursor="")
+        if refresh:
+            self.refresh(draw_selection=False)
 
     def rename_selected(self, _event: tk.Event | None = None) -> None:
         if self.selected_node_id is None:
@@ -1475,23 +1612,43 @@ class MindMapApp:
         self._clear_inline_editor()
         self._editing_node_id = node_id
         self._label_editor_var = tk.StringVar(value=node.label)
-        font_size = max(int(12 * self.scale), 8)
-        # 获取节点边框颜色用于输入框边框
-        outline = node.color
+        font_style: list[str] = []
+        if node.font_bold:
+            font_style.append("bold")
+        if node.font_italic:
+            font_style.append("italic")
+        entry_font = (
+            node.font_family if getattr(node, "font_family", "") else "Arial",
+            max(int(node.font_size * self.scale), 8),
+            " ".join(font_style) if font_style else "normal",
+        )
+        effective_border_width = node.border_width
+        if node.border_style == "bold":
+            effective_border_width *= 2
+        elif node.border_style == "none":
+            effective_border_width = 0
+        highlight = max(int(effective_border_width * self.scale), 0)
+        outline = node.color if getattr(node, "color", "") else "#000000"
+        bg_color = node.fill_color if getattr(node, "fill_color", "") else self.mind_map.background
+        font_color = node.font_color if getattr(node, "font_color", "") else "#000000"
         entry = tk.Entry(
             self.canvas,
             textvariable=self._label_editor_var,
-            font=("Helvetica", font_size, "bold"),
+            font=entry_font,
             justify="center",
-            bg=self.mind_map.background,  # 使用画布背景色
-            relief="flat",  # 扁平化边框
-            highlightthickness=2,  # 高亮边框宽度
-            highlightbackground=outline,  # 边框颜色
-            highlightcolor=outline,  # 聚焦时边框颜色
+            bg=bg_color,
+            fg=font_color,
+            insertbackground=font_color,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=highlight,
+            highlightbackground=outline,
+            highlightcolor=outline,
         )
+        node_width, node_height = self._get_node_size(node)
         center_x, center_y = self.to_screen(node.x, node.y)
-        width = max(int(NODE_RADIUS_X * 2 * self.scale), 120)
-        height = max(int(NODE_RADIUS_Y * 1.8 * self.scale), 28)
+        width = max(int(node_width * self.scale) - 2, 80)
+        height = max(int(node_height * self.scale) - 2, 28)
         window = self.canvas.create_window(
             center_x,
             center_y,
@@ -1518,18 +1675,11 @@ class MindMapApp:
         self._clear_inline_editor()
         if new_label != node.label:
             self._save_state()
-            old_label = node.label
             self.mind_map.rename_node(node.id, new_label)
-
-            # 如果文本长度变化较大，触发自动布局
-            # 避免小改动时频繁重排
-            if abs(len(new_label) - len(old_label)) > 3:
-                # 延迟触发，避免编辑时的跳动
-                self.root.after(100, lambda: self.auto_layout(save_state=False))
-            else:
-                self.refresh()
-
             self._mark_dirty()
+            self.root.after(0, lambda nid=node.id: self.auto_layout(save_state=False, preserve_view=True, ensure_visible=nid))
+        else:
+            self.refresh()
         return "break"
 
     def _cancel_inline_edit(self, _event: tk.Event | None = None) -> str:
@@ -1537,17 +1687,23 @@ class MindMapApp:
         return "break"
 
     def _clear_inline_editor(self) -> None:
+        removed = False
         if self._label_editor_window is not None:
             try:
                 self.canvas.delete(self._label_editor_window)
             except Exception:
                 pass
             self._label_editor_window = None
+            removed = True
         if self._label_editor_entry is not None and self._label_editor_entry.winfo_exists():
             self._label_editor_entry.destroy()
+            removed = True
         self._label_editor_entry = None
         self._label_editor_var = None
         self._editing_node_id = None
+        # 确保焦点回到画布，快捷键立即可用
+        if removed and self.canvas.winfo_exists():
+            self.canvas.focus_set()
 
     def delete_selected(self, _event: tk.Event | None = None) -> None:
         if self.selected_node_id is None:
@@ -1596,6 +1752,7 @@ class MindMapApp:
             return
 
         try:
+            self._cancel_association_mode(refresh=False)
             # 根据文件扩展名选择导入方法
             file_ext = Path(file_path).suffix.lower()
 
@@ -1916,7 +2073,9 @@ class MindMapApp:
             lines = content.strip().split("\n")
 
             # 创建新的思维导图
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._history.clear()
             self._redo_stack.clear()
 
@@ -1977,13 +2136,15 @@ class MindMapApp:
 
             if not root_created:
                 messagebox.showwarning("导入失败", "Markdown 文件没有识别到任何结构")
+                self._cancel_association_mode(refresh=False)
                 self.mind_map = MindMap()
+                self._apply_saved_node_style()
                 self._ensure_root()
                 return
 
             # 应用自动布局
             self.selected_node_id = self.mind_map.root_id
-            self.auto_layout()
+            self.auto_layout(preserve_view=False, ensure_visible=self.mind_map.root_id)
             self._history = [copy.deepcopy(self.mind_map.to_dict())]
             self._depth_limit = None
             self.current_file_path = None
@@ -1996,7 +2157,9 @@ class MindMapApp:
 
         except Exception as exc:
             messagebox.showerror("导入失败", f"导入 Markdown 文件时出错: {exc}")
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._ensure_root()
 
     def import_xmind(self, file_path: str) -> None:
@@ -2012,7 +2175,9 @@ class MindMapApp:
             root_element = ET.fromstring(content)
 
             # 创建新的思维导图
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._history.clear()
             self._redo_stack.clear()
 
@@ -2052,7 +2217,7 @@ class MindMapApp:
 
             # 应用自动布局
             self.selected_node_id = self.mind_map.root_id
-            self.auto_layout()
+            self.auto_layout(preserve_view=False, ensure_visible=self.mind_map.root_id)
             self._history = [copy.deepcopy(self.mind_map.to_dict())]
             self._depth_limit = None
             self.current_file_path = Path(file_path)
@@ -2065,7 +2230,9 @@ class MindMapApp:
 
         except Exception as exc:
             messagebox.showerror("导入失败", f"导入 XMind 文件时出错: {exc}")
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._ensure_root()
 
     def import_freemind(self, file_path: str) -> None:
@@ -2077,7 +2244,9 @@ class MindMapApp:
             root_element = tree.getroot()
 
             # 创建新的思维导图
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._history.clear()
             self._redo_stack.clear()
 
@@ -2107,7 +2276,7 @@ class MindMapApp:
 
             # 应用自动布局
             self.selected_node_id = self.mind_map.root_id
-            self.auto_layout()
+            self.auto_layout(preserve_view=False, ensure_visible=self.mind_map.root_id)
             self._history = [copy.deepcopy(self.mind_map.to_dict())]
             self._depth_limit = None
             self.current_file_path = Path(file_path)
@@ -2120,7 +2289,9 @@ class MindMapApp:
 
         except Exception as exc:
             messagebox.showerror("导入失败", f"导入 FreeMind 文件时出错: {exc}")
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._ensure_root()
 
     def import_opml(self, file_path: str) -> None:
@@ -2132,7 +2303,9 @@ class MindMapApp:
             root_element = tree.getroot()
 
             # 创建新的思维导图
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._history.clear()
             self._redo_stack.clear()
 
@@ -2166,7 +2339,7 @@ class MindMapApp:
 
             # 应用自动布局
             self.selected_node_id = self.mind_map.root_id
-            self.auto_layout()
+            self.auto_layout(preserve_view=False, ensure_visible=self.mind_map.root_id)
             self._history = [copy.deepcopy(self.mind_map.to_dict())]
             self._depth_limit = None
             self.current_file_path = Path(file_path)
@@ -2179,7 +2352,9 @@ class MindMapApp:
 
         except Exception as exc:
             messagebox.showerror("导入失败", f"导入 OPML 文件时出错: {exc}")
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._ensure_root()
 
     def import_mmap(self, file_path: str) -> None:
@@ -2191,7 +2366,9 @@ class MindMapApp:
             root_element = tree.getroot()
 
             # 创建新的思维导图
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._history.clear()
             self._redo_stack.clear()
 
@@ -2233,7 +2410,7 @@ class MindMapApp:
 
             # 应用自动布局
             self.selected_node_id = self.mind_map.root_id
-            self.auto_layout()
+            self.auto_layout(preserve_view=False, ensure_visible=self.mind_map.root_id)
             self._history = [copy.deepcopy(self.mind_map.to_dict())]
             self._depth_limit = None
             self.current_file_path = Path(file_path)
@@ -2246,7 +2423,9 @@ class MindMapApp:
 
         except Exception as exc:
             messagebox.showerror("导入失败", f"导入 MindManager 文件时出错: {exc}")
+            self._cancel_association_mode(refresh=False)
             self.mind_map = MindMap()
+            self._apply_saved_node_style()
             self._ensure_root()
 
     def attach_file(self, _event: tk.Event | None = None) -> None:
@@ -2497,10 +2676,12 @@ class MindMapApp:
 
     def quick_add_child(self, event: tk.Event | None = None) -> str | None:
         """Tab键快速添加子节点"""
-        # 如果存在修饰键（Shift/Ctrl/Alt），不处理，交由其他快捷键
+        # 如果存在修饰键（Shift/Ctrl/Alt/Meta），不处理，交由其他快捷键
         if event is not None:
             state = getattr(event, "state", 0) or 0
-            if state & (0x0001 | 0x0004 | 0x0008):
+            if state & MODIFIER_MASK:
+                return None
+            if event.keysym in {"ISO_Left_Tab", "Shift_L", "Shift_R"}:
                 return None
         # 检查焦点是否在输入框中
         focus_widget = self.root.focus_get()
@@ -2514,15 +2695,15 @@ class MindMapApp:
         if self.selected_node_id is None:
             return "break"
         # 添加子节点
-        self.add_child()
-        return "break"
+        result = self.add_child()
+        return result or "break"
 
     def quick_add_sibling(self, event: tk.Event | None = None) -> str | None:
         """Enter键快速添加兄弟节点"""
-        # 如果存在修饰键（Shift/Ctrl/Alt），不处理，交由其他快捷键
+        # 如果存在修饰键（Shift/Ctrl/Alt/Meta），不处理，交由其他快捷键
         if event is not None:
             state = getattr(event, "state", 0) or 0
-            if state & (0x0001 | 0x0004 | 0x0008):
+            if state & MODIFIER_MASK:
                 return None
         # 检查焦点是否在输入框中
         focus_widget = self.root.focus_get()
@@ -2536,8 +2717,8 @@ class MindMapApp:
         if self.selected_node_id is None:
             return "break"
         # 添加兄弟节点
-        self.add_sibling()
-        return "break"
+        result = self.add_sibling()
+        return result or "break"
 
     def on_zoom(self, event: tk.Event, delta: int | None = None) -> None:
         if delta is None:
@@ -2601,7 +2782,24 @@ class MindMapApp:
     def on_canvas_click(self, event: tk.Event[tk.Canvas]) -> str:
         world_x, world_y = self.to_world(event.x, event.y)
         node_id = self._find_node_at(world_x, world_y)
+        self._context_menu_world = None
         self._dragged = False
+                if self._association_start_id is not None:
+            if node_id is None:
+                self._cancel_association_mode(refresh=False)
+            elif node_id == self._association_start_id:
+                self._cancel_association_mode()
+                return "break"
+            else:
+                self._save_state()
+                self.mind_map.add_association(self._association_start_id, node_id)
+                self.selected_node_id = node_id
+                self._association_start_id = None
+                self.canvas.config(cursor="")
+                self._mark_dirty()
+                self._ensure_node_visible(node_id)
+                self.refresh()
+                return "break"
         if node_id is not None:
             # 检查是否点击在折叠按钮上
             if self._is_on_collapse_button(world_x, world_y, node_id):
@@ -2826,11 +3024,14 @@ class MindMapApp:
     def show_context_menu(self, event: tk.Event[tk.Canvas]) -> None:
         world_x, world_y = self.to_world(event.x, event.y)
         node_id = self._find_node_at(world_x, world_y)
+        self._context_menu_world = (world_x, world_y)
         if node_id is not None:
             self.selected_node_id = node_id
             self.refresh(draw_selection=False)
         if self.selected_node_id is not None:
             node = self.mind_map.get_node(self.selected_node_id)
+            self.context_menu.entryconfig("添加子节点", state=tk.NORMAL)
+            self.context_menu.entryconfig("添加兄弟节点", state=tk.NORMAL)
             state = tk.NORMAL if node.attachment else tk.DISABLED
             self.context_menu.entryconfig("打开附件", state=state)
             self.context_menu.entryconfig("移除附件", state=state)
@@ -2840,12 +3041,16 @@ class MindMapApp:
             self.context_menu.entryconfig("重命名", state=tk.NORMAL)
             self.context_menu.entryconfig("删除", state=tk.NORMAL)
         else:
+            self.context_menu.entryconfig("添加子节点", state=tk.DISABLED)
+            self.context_menu.entryconfig("添加兄弟节点", state=tk.DISABLED)
             self.context_menu.entryconfig("打开附件", state=tk.DISABLED)
             self.context_menu.entryconfig("移除附件", state=tk.DISABLED)
             self.context_menu.entryconfig("复制", state=tk.DISABLED)
             self.context_menu.entryconfig("粘贴", state=tk.DISABLED if self._clipboard_data is None else tk.NORMAL)
             self.context_menu.entryconfig("重命名", state=tk.DISABLED)
             self.context_menu.entryconfig("删除", state=tk.DISABLED)
+        self.context_menu.entryconfig("创建关联线", state=tk.NORMAL if self.selected_node_id is not None else tk.DISABLED)
+        self.context_menu.entryconfig("添加独立节点", state=tk.NORMAL)
         try:
             self.context_menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -2861,6 +3066,7 @@ class MindMapApp:
         self._save_state()
         self.mind_map.update_color(self.selected_node_id, color)
         self.refresh()
+        self._update_default_style(border_color=color)
         self._mark_dirty()
 
     def set_fill_color(self, color: str) -> None:
@@ -2872,6 +3078,7 @@ class MindMapApp:
         node = self.mind_map.get_node(self.selected_node_id)
         node.fill_color = color
         self.refresh()
+        self._update_default_style(fill_color=color)
         self._mark_dirty()
 
     def choose_fill_color(self) -> None:
@@ -2892,8 +3099,10 @@ class MindMapApp:
         self._save_state()
         node = self.mind_map.get_node(self.selected_node_id)
         node.border_style = self.border_style_var.get()
+        self._update_default_style(border_style=node.border_style)
         self.auto_layout(save_state=False)
         self._mark_dirty()
+        self._request_layout_after_style_change()
 
     def update_border_width(self) -> None:
         """更新边框宽度"""
@@ -2904,8 +3113,10 @@ class MindMapApp:
         self.border_width_label.config(text=str(width))
         node = self.mind_map.get_node(self.selected_node_id)
         node.border_width = width
+        self._update_default_style(border_width=width)
         self.auto_layout(save_state=False)
         self._mark_dirty()
+        self._request_layout_after_style_change()
 
     def update_corner_radius(self) -> None:
         """更新圆角半径"""
@@ -2916,8 +3127,10 @@ class MindMapApp:
         self.corner_radius_label.config(text=str(radius))
         node = self.mind_map.get_node(self.selected_node_id)
         node.corner_radius = radius
+        self._update_default_style(corner_radius=radius)
         self.auto_layout(save_state=False)
         self._mark_dirty()
+        self._request_layout_after_style_change()
 
     def reset_node_to_auto_size(self) -> None:
         """重置节点为自动大小（根据文本内容自动计算）"""
@@ -2934,7 +3147,8 @@ class MindMapApp:
             fg="#059669"
         )
         # 触发自动布局以调整间距
-        self.auto_layout(save_state=False)
+        self.refresh()
+        self._request_layout_after_style_change()
         self._mark_dirty()
 
     def update_font_size(self) -> None:
@@ -2947,6 +3161,8 @@ class MindMapApp:
         node = self.mind_map.get_node(self.selected_node_id)
         node.font_size = size
         self.refresh()
+        self._update_default_style(font_size=size)
+        self._request_layout_after_style_change()
         self._mark_dirty()
 
     def update_font_family(self) -> None:
@@ -2958,6 +3174,8 @@ class MindMapApp:
         node = self.mind_map.get_node(self.selected_node_id)
         node.font_family = font_family
         self.refresh()
+        self._update_default_style(font_family=font_family)
+        self._request_layout_after_style_change()
         self._mark_dirty()
 
     def select_font_color(self) -> None:
@@ -2973,6 +3191,7 @@ class MindMapApp:
             node.font_color = color[1]
             self.font_color_preview.config(fg=color[1])
             self.refresh()
+            self._update_default_style(font_color=color[1])
             self._mark_dirty()
 
     def update_font_style(self) -> None:
@@ -2986,6 +3205,13 @@ class MindMapApp:
         node.font_underline = self.font_underline_var.get()
         node.font_strikethrough = self.font_strikethrough_var.get()
         self.refresh()
+        self._update_default_style(
+            font_bold=node.font_bold,
+            font_italic=node.font_italic,
+            font_underline=node.font_underline,
+            font_strikethrough=node.font_strikethrough,
+        )
+        self._request_layout_after_style_change()
         self._mark_dirty()
 
     def update_branch_style(self) -> None:
@@ -2996,6 +3222,7 @@ class MindMapApp:
         node = self.mind_map.get_node(self.selected_node_id)
         node.branch_style = self.branch_style_var.get()
         self.refresh()
+        self._update_default_style(branch_style=node.branch_style)
         self._mark_dirty()
 
     def _update_style_controls(self, node) -> None:
@@ -3048,6 +3275,7 @@ class MindMapApp:
     def undo(self, _event: tk.Event | None = None) -> None:
         if not self._history:
             return
+        self._cancel_association_mode(refresh=False)
         self._redo_stack.append(copy.deepcopy(self.mind_map.to_dict()))
         state = self._history.pop()
         self.mind_map = MindMap.from_dict(copy.deepcopy(state))
@@ -3058,6 +3286,7 @@ class MindMapApp:
     def redo(self, _event: tk.Event | None = None) -> None:
         if not self._redo_stack:
             return
+        self._cancel_association_mode(refresh=False)
         self._history.append(copy.deepcopy(self.mind_map.to_dict()))
         state = self._redo_stack.pop()
         self.mind_map = MindMap.from_dict(copy.deepcopy(state))
@@ -3068,7 +3297,9 @@ class MindMapApp:
     def new_map(self, _event: tk.Event | None = None) -> None:
         if self.mind_map.nodes() and not messagebox.askyesno("确认", "确定要新建并丢失当前更改吗？"):
             return
+        self._cancel_association_mode(refresh=False)
         self.mind_map = MindMap()
+        self._apply_saved_node_style()
 
         # 应用默认设置
         self.mind_map.background_type = self.default_settings["background_type"]
@@ -3087,13 +3318,29 @@ class MindMapApp:
         self._cancel_autosave()
         self._update_window_title()
 
-    def auto_layout(self, _event: tk.Event | None = None, *, save_state: bool = True) -> None:
+    def auto_layout(
+        self,
+        _event: tk.Event | None = None,
+        *,
+        save_state: bool = True,
+        preserve_view: bool = True,
+        ensure_visible: int | None = None,
+    ) -> None:
         """根据当前布局类型自动排版"""
         if self.mind_map.root_id is None:
             return
+        if self._pending_layout_after_id is not None:
+            self.root.after_cancel(self._pending_layout_after_id)
+            self._pending_layout_after_id = None
         if save_state:
             self._save_state()
-
+        if ensure_visible is None:
+            ensure_visible = self.selected_node_id
+        center_point: tuple[float, float] | None = None
+        if preserve_view:
+            canvas_width = max(self.canvas.winfo_width(), 1)
+            canvas_height = max(self.canvas.winfo_height(), 1)
+            center_point = self.to_world(canvas_width / 2, canvas_height / 2)
         layout_type = self.mind_map.layout_type
         if layout_type == "logic_right":
             self._layout_logic_right()
@@ -3110,13 +3357,15 @@ class MindMapApp:
         else:
             self._layout_logic_right()  # 默认使用右侧布局
 
-        # 如果有选中的节点，以选中节点为中心；否则以根节点为中心
-        if self.selected_node_id is not None:
-            self._center_on_node(self.selected_node_id)
+        if preserve_view and center_point is not None:
+            self._set_view_center(*center_point)
         else:
-            self._center_on_node(self.mind_map.root_id)
-
+            focus_id = ensure_visible or self.selected_node_id or self.mind_map.root_id
+            if focus_id is not None:
+                self._center_on_node(focus_id)
         self.refresh()
+        if ensure_visible is not None and not preserve_view:
+            self._ensure_node_visible(ensure_visible)
         self._mark_dirty()
 
     def _layout_logic_right(self) -> None:
@@ -3436,7 +3685,8 @@ class MindMapApp:
         """设置布局类型并重新排版"""
         self._save_state()
         self.mind_map.set_layout_type(layout_type)
-        self.auto_layout(save_state=False)
+        target_id = self.selected_node_id or self.mind_map.root_id
+        self.auto_layout(save_state=False, preserve_view=True, ensure_visible=target_id)
         self._mark_dirty()
 
     def apply_theme(self, theme_name: str) -> None:
@@ -3731,19 +3981,33 @@ class MindMapApp:
 
     def _compute_depths(self) -> dict[int, int]:
         depths: dict[int, int] = {}
-        if self.mind_map.root_id is None:
-            return depths
-        queue: deque[tuple[int, int]] = deque([(self.mind_map.root_id, 0)])
-        while queue:
-            node_id, depth = queue.popleft()
-            if node_id in depths:
+        visited: set[int] = set()
+
+        def traverse(start_id: int, start_depth: int) -> None:
+            queue: deque[tuple[int, int]] = deque([(start_id, start_depth)])
+            while queue:
+                node_id, depth = queue.popleft()
+                if node_id in visited:
+                    continue
+                if node_id not in self.mind_map._nodes:
+                    continue
+                visited.add(node_id)
+                depths[node_id] = depth
+                node = self.mind_map.get_node(node_id)
+                if not node.collapsed:
+                    for child_id in node.children:
+                        queue.append((child_id, depth + 1))
+
+        if self.mind_map.root_id is not None:
+            traverse(self.mind_map.root_id, 0)
+
+        # 处理独立节点或其他未访问的节点，使其也能出现在画布上
+        for node in self.mind_map.nodes():
+            if node.id in visited:
                 continue
-            depths[node_id] = depth
-            node = self.mind_map.get_node(node_id)
-            # 如果节点被折叠，不添加其子节点
-            if not node.collapsed:
-                for child_id in node.children:
-                    queue.append((child_id, depth + 1))
+                        if node.parent_id is None or node.parent_id not in self.mind_map._nodes:
+                traverse(node.id, 0)
+
         return depths
 
     def _render_background(self, canvas_width: int, canvas_height: int) -> None:
@@ -3907,6 +4171,57 @@ class MindMapApp:
                         smooth=True,
                         splinesteps=20
                     )
+
+        association_color = "#6366f1"
+        for assoc_id, assoc in self.mind_map.get_associations().items():
+            from_id = assoc.get("from")
+            to_id = assoc.get("to")
+            if from_id is None or to_id is None:
+                continue
+            if from_id not in self._visible_node_ids or to_id not in self._visible_node_ids:
+                continue
+            if from_id not in self.mind_map._nodes or to_id not in self.mind_map._nodes:
+                continue
+            start_node = self.mind_map.get_node(from_id)
+            end_node = self.mind_map.get_node(to_id)
+            start_x, start_y = self._node_edge_point(start_node, end_node.x, end_node.y)
+            end_x, end_y = self._node_edge_point(end_node, start_node.x, start_node.y)
+            sx, sy = self.to_screen(start_x, start_y)
+            ex, ey = self.to_screen(end_x, end_y)
+            dx = ex - sx
+            dy = ey - sy
+            length = (dx * dx + dy * dy) ** 0.5 or 1.0
+            offset = min(max(length * 0.2, 30), 120)
+            norm_x = -dy / length
+            norm_y = dx / length
+            control_x = (sx + ex) / 2 + norm_x * offset
+            control_y = (sy + ey) / 2 + norm_y * offset
+            style = assoc.get("style", "dashed")
+            dash = (8, 6) if style == "dashed" else None
+            width = 2 if style != "bold" else 3
+            self.canvas.create_line(
+                sx,
+                sy,
+                control_x,
+                control_y,
+                ex,
+                ey,
+                fill=association_color,
+                width=width,
+                smooth=True,
+                splinesteps=24,
+                dash=dash,
+            )
+            label = assoc.get("label", "").strip()
+            if label:
+                self.canvas.create_text(
+                    control_x,
+                    control_y,
+                    text=label,
+                    font=("Arial", max(int(10 * self.scale), 6), "italic"),
+                    fill=association_color,
+                    tags=f"assoc_label_{assoc_id}",
+                )
 
         # 绘制节点（支持自定义样式）
         for node in self.mind_map.nodes():
@@ -4088,6 +4403,39 @@ class MindMapApp:
                         fill=outline,
                         width=2,
                     )
+
+        if self._association_start_id is not None and self._association_start_id in self._visible_node_ids:
+            start_node = self.mind_map.get_node(self._association_start_id)
+            center_x, center_y = self.to_screen(start_node.x, start_node.y)
+            width, height = self._get_node_size(start_node)
+            radius_x = width * self.scale / 2 + 10
+            radius_y = height * self.scale / 2 + 10
+            self.canvas.create_oval(
+                center_x - radius_x,
+                center_y - radius_y,
+                center_x + radius_x,
+                center_y + radius_y,
+                outline="#6366f1",
+                width=2,
+                dash=(6, 4),
+            )
+
+        if self._association_start_id is not None and self._association_start_id in self._visible_node_ids:
+            start_node = self.mind_map.get_node(self._association_start_id)
+            center_x, center_y = self.to_screen(start_node.x, start_node.y)
+            width, height = self._get_node_size(start_node)
+            node_width, node_height = self._get_node_size(node)
+            radius_x = node_width * self.scale / 2 + 4
+            radius_y = node_height * self.scale / 2 + 4
+            self.canvas.create_oval(
+                center_x - radius_x,
+                center_y - radius_y,
+                center_x + radius_x,
+                center_y + radius_y,
+                outline="#6366f1",
+                width=2,
+                dash=(6, 4),
+            )
 
         if draw_selection and self.selected_node_id is not None:
             node = self.mind_map.get_node(self.selected_node_id)
