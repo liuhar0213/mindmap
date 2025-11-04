@@ -1063,8 +1063,10 @@ class MindMapApp:
         self._save_shortcuts()
 
         # 确保Tab和Return键的高优先级绑定（使用bind_all确保全局生效）
-        self.root.bind_all("<Tab>", self.quick_add_child)
-        self.root.bind_all("<Return>", self.quick_add_sibling)
+        self.root.unbind_all("<Tab>")
+        self.root.unbind_all("<Return>")
+        self.root.bind_all("<Tab>", self.quick_add_child, add="+")
+        self.root.bind_all("<Return>", self.quick_add_sibling, add="+")
 
         # 绑定方向键导航（在所有快捷键之后）
         self.root.bind("<Left>", self.navigate_left)
@@ -1434,7 +1436,7 @@ class MindMapApp:
         self._ensure_depth_visible(node.id)
         self.selected_node_id = node.id
         # 自动排版（已包含refresh）
-        self.auto_layout()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
         self.start_inline_edit(node.id, select_all=True)
         return "break"
@@ -1452,7 +1454,7 @@ class MindMapApp:
         self._ensure_depth_visible(node.id)
         self.selected_node_id = node.id
         # 自动排版（已包含refresh）
-        self.auto_layout()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
         self.start_inline_edit(node.id, select_all=True)
         return "break"
@@ -1523,7 +1525,7 @@ class MindMapApp:
             # 避免小改动时频繁重排
             if abs(len(new_label) - len(old_label)) > 3:
                 # 延迟触发，避免编辑时的跳动
-                self.root.after(100, self.auto_layout)
+                self.root.after(100, lambda: self.auto_layout(save_state=False))
             else:
                 self.refresh()
 
@@ -2495,6 +2497,11 @@ class MindMapApp:
 
     def quick_add_child(self, event: tk.Event | None = None) -> str | None:
         """Tab键快速添加子节点"""
+        # 如果存在修饰键（Shift/Ctrl/Alt），不处理，交由其他快捷键
+        if event is not None:
+            state = getattr(event, "state", 0) or 0
+            if state & (0x0001 | 0x0004 | 0x0008):
+                return None
         # 检查焦点是否在输入框中
         focus_widget = self.root.focus_get()
         # 如果在编辑节点，不处理Tab键
@@ -2512,6 +2519,11 @@ class MindMapApp:
 
     def quick_add_sibling(self, event: tk.Event | None = None) -> str | None:
         """Enter键快速添加兄弟节点"""
+        # 如果存在修饰键（Shift/Ctrl/Alt），不处理，交由其他快捷键
+        if event is not None:
+            state = getattr(event, "state", 0) or 0
+            if state & (0x0001 | 0x0004 | 0x0008):
+                return None
         # 检查焦点是否在输入框中
         focus_widget = self.root.focus_get()
         # 如果在编辑节点，不处理Enter键
@@ -2880,7 +2892,7 @@ class MindMapApp:
         self._save_state()
         node = self.mind_map.get_node(self.selected_node_id)
         node.border_style = self.border_style_var.get()
-        self.refresh()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
 
     def update_border_width(self) -> None:
@@ -2892,7 +2904,7 @@ class MindMapApp:
         self.border_width_label.config(text=str(width))
         node = self.mind_map.get_node(self.selected_node_id)
         node.border_width = width
-        self.refresh()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
 
     def update_corner_radius(self) -> None:
@@ -2904,7 +2916,7 @@ class MindMapApp:
         self.corner_radius_label.config(text=str(radius))
         node = self.mind_map.get_node(self.selected_node_id)
         node.corner_radius = radius
-        self.refresh()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
 
     def reset_node_to_auto_size(self) -> None:
@@ -2922,7 +2934,7 @@ class MindMapApp:
             fg="#059669"
         )
         # 触发自动布局以调整间距
-        self.auto_layout()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
 
     def update_font_size(self) -> None:
@@ -3075,11 +3087,12 @@ class MindMapApp:
         self._cancel_autosave()
         self._update_window_title()
 
-    def auto_layout(self, _event: tk.Event | None = None) -> None:
+    def auto_layout(self, _event: tk.Event | None = None, *, save_state: bool = True) -> None:
         """根据当前布局类型自动排版"""
         if self.mind_map.root_id is None:
             return
-        self._save_state()
+        if save_state:
+            self._save_state()
 
         layout_type = self.mind_map.layout_type
         if layout_type == "logic_right":
@@ -3423,7 +3436,7 @@ class MindMapApp:
         """设置布局类型并重新排版"""
         self._save_state()
         self.mind_map.set_layout_type(layout_type)
-        self.auto_layout()
+        self.auto_layout(save_state=False)
         self._mark_dirty()
 
     def apply_theme(self, theme_name: str) -> None:
